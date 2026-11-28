@@ -5,11 +5,14 @@
 #include <vector>
 #include <cctype>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <dirent.h>
 #include <unistd.h>
 #include <cerrno>
 #include <cstring>
 #include <climits>
 #include <cstdlib>
+#include <algorithm>
 #ifdef __linux__
 #include <sys/xattr.h>
 #endif
@@ -600,8 +603,105 @@ static bool overwrite_file(const std::string & path, const std::string & data, c
     return true;
 }
 
+// [NEW] Recursive file collection helpers.
+static bool has_target_ext(const std::string & name) {
+    static const char *exts[] = { ".c", ".cpp", ".h", ".hpp" };
+    size_t dot = name.rfind('.');
+    if (dot == std::string::npos || dot == 0) return false;
+    std::string ext = name.substr(dot);
+    for (auto e : exts) if (ext == e) return true;
+    return false;
+}
+
+static void collect_recursive(const std::string & root,
+                              std::vector<std::string> & out)
+{
+    DIR *d = opendir(root.c_str());
+    if (!d) {
+        std::cerr << "nuke: opendir(" << root << "): "
+                  << std::strerror(errno) << "\n";
+        return;
+    }
+    struct dirent *ent;
+    std::vector<std::string> subdirs;
+    while ((ent = readdir(d)) != nullptr) {
+        std::string name = ent->d_name;
+        if (name == "." || name == "..") continue;
+        std::string full = (root == ".") ? name : (root + "/" + name);
+        struct stat st{};
+        if (lstat(full.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            subdirs.push_back(full);
+        } else if (S_ISREG(st.st_mode) && has_target_ext(name)) {
+            out.push_back(full);
+        }
+    }
+    closedir(d);
+    for (auto & s : subdirs) collect_recursive(s, out);
+}
+
+// [REFACTOR] Shared single-file processing pipeline.
+// Returns 0 on success, 1 on error (including --check failure).
+static int process_one_file(const std::string & path,
+                            bool cleanOnly, bool prettyOnly,
+                            bool backup, bool check)
+{
+    struct stat src_stat_before{};
+    bool have_stat_before = (stat(path.c_str(), &src_stat_before) == 0);
+
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        std::cerr << "cannot open: " << path << "\n";
+        return 1;
+    }
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    std::string src = ss.str();
+
+    LineEnding src_le = detect_line_ending(src);
+    bool had_trailing_nl = !src.empty() && src.back() == '\n';
+
+    std::string result;
+    if (cleanOnly)       result = cleancc(src);
+    else if (prettyOnly) result = prettiercc(src);
+    else                 result = prettiercc(cleancc(src));
+
+    if (!cleanOnly) { // a prettier pass ran
+        if (!had_trailing_nl && !result.empty() && result.back() == '\n')
+            result.pop_back();
+    }
+    apply_line_ending(result, src_le);
+
+    if (check) {
+        if (result == src) return 0;
+        std::cerr << "nuke: " << path << " would be modified\n";
+        return 1;
+    }
+    if (result == src) return 0; // no-op, skip write to preserve mtime
+
+    if (backup) {
+        std::string bak = path + ".bak";
+        std::ofstream bf(bak, std::ios::binary | std::ios::trunc);
+        if (!bf) {
+            std::cerr << "nuke: cannot create " << bak << "\n";
+            return 1;
+        }
+        bf.write(src.data(), (std::streamsize)src.size());
+        if (!bf) {
+            std::cerr << "nuke: write failed for " << bak << "\n";
+            return 1;
+        }
+        std::cerr << "nuke: backed up " << path << " -> " << bak << "\n";
+    }
+    if (!overwrite_file(path, result,
+                        have_stat_before ? &src_stat_before : nullptr))
+        return 1;
+    std::cerr << "nuke: rewrote " << path << "\n";
+    return 0;
+}
+
 static void usage(const char *prog) {
-    std::cout << "usage: " << prog << " [options] [input-file]\n" "\n" "Modes (default: clean + prettify):\n" "  -c, --clean         strip comments only\n" "  -p, --pretty        reformat only (input must be comment-free)\n" "\n" "Output:\n" "  -o FILE             write to FILE (default: stdout)\n" "  -ov, --overwrite    rewrite input file in place (atomic)\n" "  -i                  alias for -ov (sed -i style)\n" "  -b, --backup        with -ov: save original to FILE.bak\n" "  --check             exit 1 if file would change, 0 if clean\n" "\n" "Other:\n" "  -h, --help          show this help\n" "\n" "Input '-' or omitted reads from stdin.\n" "\n" "Examples:\n" "  " << prog << " foo.cpp > foo.clean.cpp\n" "  " << prog << " -c foo.c                  # comments only, to stdout\n" "  " << prog << " -i src/*.cpp              # rewrite in place, keep mtime if no-op\n" "  " << prog << " -i -b src/foo.cpp         # ...and save foo.cpp.bak first\n" "  " << prog << " --check src/*.cpp         # CI: fail if any file needs cleaning\n";
+    std::cout << "usage: " << prog << " [options] [input-file | directory]\n" "\n" "Modes (default: clean + prettify):\n" "  -c, --clean         strip comments only\n" "  -p, --pretty        reformat only (input must be comment-free)\n" "  -r, --recursive     recurse into DIR (default '.'), rewrite all\n" "                      .c/.cpp/.h/.hpp files in place\n" "\n" "Output:\n" "  -o FILE             write to FILE (default: stdout)\n" "  -ov, --overwrite    rewrite input file in place (atomic)\n" "  -i                  alias for -ov (sed -i style)\n" "  -b, --backup        with -ov: save original to FILE.bak\n" "  --check             exit 1 if file would change, 0 if clean\n" "\n" "Other:\n" "  -h, --help          show this help\n" "\n" "Input '-' or omitted reads from stdin.\n" "\n" "Examples:\n" "  " << prog << " foo.cpp > foo.clean.cpp\n" "  " << prog << " -c foo.c                  # comments only, to stdout\n" "  " << prog << " -i src/*.cpp              # rewrite in place, keep mtime if no-op\n" "  " << prog << " -i -b src/foo.cpp         # ...and save foo.cpp.bak first\n" "  " << prog << " -r                        # rewrite every match under '.'\n" "  " << prog << " -r src/                   # rewrite every match under src/\n" "  " << prog << " -r -b --check src/        # CI: report all files that would change\n" "  " << prog << " --check src/*.cpp         # CI: fail if any file needs cleaning\n";
 }
 
 int main(int argc, char * *argv) {
@@ -610,11 +710,13 @@ int main(int argc, char * *argv) {
     bool overwrite = false;
     bool backup = false;
     bool check = false;
+    bool recursive = false;               // [NEW]
     std::string infile, outfile;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-c" || a == "--clean")cleanOnly = true;
         else if (a == "-p" || a == "--pretty")prettyOnly = true;
+        else if (a == "-r" || a == "--recursive")recursive = true;   // [NEW]
         else if (a == "-o" && i + 1 < argc)outfile = argv[ ++i];
         else if (a == "-ov" || a == "--overwrite")overwrite = true;
         else if (a == "-i")overwrite = true;
@@ -636,18 +738,52 @@ int main(int argc, char * *argv) {
         std::cerr << "nuke: -ov requires a file path, not stdin\n";
         return 1;
     }
-    if (backup && !overwrite) {
-        std::cerr << "nuke: -b requires -ov\n";
+    if (backup && !overwrite && !recursive) {          // [CHANGED] allow with -r
+        std::cerr << "nuke: -b requires -ov (or -r)\n";
         return 1;
     }
-    if (check && (overwrite || !outfile.empty() || backup)) {
+    if (check && (overwrite || !outfile.empty() || backup) && !recursive) {
+        // [CHANGED] allow --check with -r (and -b with -r, handled above)
         std::cerr << "nuke: --check cannot be combined with -ov/-o/-b\n";
         return 1;
     }
-    if (check && (infile.empty() || infile == "-")) {
+    if (check && (infile.empty() || infile == "-") && !recursive) {
         std::cerr << "nuke: --check requires a file path, not stdin\n";
         return 1;
     }
+    if (recursive && !outfile.empty()) {               // [NEW]
+        std::cerr << "nuke: -r cannot be combined with -o\n";
+        return 1;
+    }
+    if (recursive && !infile.empty() && infile != "-") { // [NEW]
+        struct stat st{};
+        if (stat(infile.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+            std::cerr << "nuke: -r argument must be a directory: "
+                      << infile << "\n";
+            return 1;
+        }
+    }
+
+    // [NEW] Recursive mode: walk dir, process each matching file in place.
+    if (recursive) {
+        std::string root = (infile.empty() || infile == "-") ? "." : infile;
+        std::vector<std::string> files;
+        collect_recursive(root, files);
+        if (files.empty()) {
+            std::cerr << "nuke: no .c/.cpp/.h/.hpp files under "
+                      << root << "\n";
+            return 0;
+        }
+        std::sort(files.begin(), files.end()); // deterministic order
+        int rc = 0;
+        for (const auto & fp : files) {
+            int r = process_one_file(fp, cleanOnly, prettyOnly, backup, check);
+            if (r != 0) rc = 1;
+        }
+        return rc;
+    }
+
+    // ---- Original single-file / stdin path (unchanged) ----
     struct stat src_stat_before {
     };
     bool have_stat_before = false;
